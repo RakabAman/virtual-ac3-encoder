@@ -1,0 +1,787 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index cfef92d..ff0bef4 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -46,6 +46,7 @@ add_library(ac3core STATIC
+   src/SpdifEncoder.cpp
+   src/SpdifEncoder.h
+   src/RingBuffer.h
++  src/Equalizer.h
+ )
+ target_include_directories(ac3core PUBLIC src)
+ target_link_libraries(ac3core PUBLIC ffmpeg)
+@@ -137,6 +138,7 @@ add_executable(unit_tests
+   test/test_ringbuffer.cpp
+   test/test_encoder.cpp
+   test/test_upmix.cpp
++  test/test_equalizer.cpp
+ )
+ target_include_directories(unit_tests PRIVATE
+   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/doctest"
+diff --git a/engine/src/Config.h b/engine/src/Config.h
+index 09decd8..2f5c8d4 100644
+--- a/engine/src/Config.h
++++ b/engine/src/Config.h
+@@ -3,6 +3,8 @@
+ 
+ #include <string>
+ 
++#include "Equalizer.h"
++
+ struct Config
+ {
+   bool listDevices = false;
+@@ -67,4 +69,7 @@ struct Config
+   std::string outputMode = "ac3";
+   int64_t dtsBitRate = 1536000; // DTS Core: 1536000 (full-rate 1.5 Mbps) or 768000 (half-rate)
+   std::string upmix = "surround";
++
++  // Built-in 10-band equalizer (config keys: eq, eq_bands, eq_preamp, eq_auto_preamp).
++  EqSettings eq;
+ };
+diff --git a/engine/src/Equalizer.h b/engine/src/Equalizer.h
+new file mode 100644
+index 0000000..3e82425
+--- /dev/null
++++ b/engine/src/Equalizer.h
+@@ -0,0 +1,269 @@
++// Equalizer.h — 10-band graphic equalizer (RBJ biquads), applied to every channel.
++//
++// Used by SpdifEncoder (planar float, just before the AC3/DTS encode) and by
++// WasapiPcmOutput (interleaved stereo, PCM mode).
++//
++// Threading model
++//   * SetSettings()      : any thread (control loop). Takes a short mutex.
++//   * Process*()         : the audio thread only. Never blocks: it picks up new settings with
++//                          try_lock() and simply tries again on the next packet if the control
++//                          thread happens to hold the lock at that moment.
++//
++// Design notes
++//   * Band 0 (31 Hz) is a low shelf, band 9 (16 kHz) a high shelf, the rest are peaking
++//     filters with Q = 1.41 (octave spacing), so the curve is smooth across the whole range.
++//   * Filters run in double precision (state + coefficients): a float biquad at 31 Hz / 48 kHz
++//     loses too much precision and gets noisy.
++//   * "Auto pre-amp" lowers the whole signal by the largest positive band gain, so boosting a
++//     band can never push a full-scale signal over 0 dBFS. A hard clamp to +/-1.0 is the last
++//     line of defence (only active while the EQ is enabled).
++//   * Bands that are flat (|gain| < 0.05 dB) are skipped entirely; with everything flat and no
++//     pre-amp the processor is a no-op.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <mutex>
++
++struct EqSettings
++{
++  static constexpr int kBands = 10;
++
++  bool  enabled = false;
++  bool  autoPreamp = true;                 // compensate the largest boost automatically
++  float preampDb = 0.0f;                   // manual pre-amp, -24 .. +6 dB
++  std::array<float, kBands> bandsDb{};     // each -12 .. +12 dB
++
++  static constexpr float kMaxBandDb = 12.0f;
++  static constexpr float kMinPreampDb = -24.0f;
++  static constexpr float kMaxPreampDb = 6.0f;
++
++  // Centre frequencies (Hz): the classic ISO octave set.
++  static constexpr std::array<float, kBands> kFreqs{
++      31.25f, 62.5f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f};
++
++  void Clamp()
++  {
++    preampDb = std::isfinite(preampDb) ? std::clamp(preampDb, kMinPreampDb, kMaxPreampDb) : 0.0f;
++    for (float& b : bandsDb)
++      b = std::isfinite(b) ? std::clamp(b, -kMaxBandDb, kMaxBandDb) : 0.0f;
++  }
++
++  bool operator==(const EqSettings& o) const
++  {
++    return enabled == o.enabled && autoPreamp == o.autoPreamp && preampDb == o.preampDb &&
++           bandsDb == o.bandsDb;
++  }
++  bool operator!=(const EqSettings& o) const { return !(*this == o); }
++};
++
++class GraphicEq
++{
++public:
++  static constexpr int kMaxChannels = 8;
++  static constexpr int kBands = EqSettings::kBands;
++
++  // Call once before audio starts (not concurrently with Process*).
++  void Configure(double sampleRate, int channels)
++  {
++    sampleRate_ = sampleRate > 1000.0 ? sampleRate : 48000.0;
++    channels_ = std::clamp(channels, 1, kMaxChannels);
++    std::lock_guard<std::mutex> lk(mutex_);
++    dirty_.store(true, std::memory_order_release); // (re)build coefficients for the new rate
++  }
++
++  // Thread-safe; takes effect within one audio packet.
++  void SetSettings(const EqSettings& s)
++  {
++    EqSettings c = s;
++    c.Clamp();
++    std::lock_guard<std::mutex> lk(mutex_);
++    pending_ = c;
++    dirty_.store(true, std::memory_order_release);
++  }
++
++  // Planar float, one pointer per channel (AVFrame::extended_data layout).
++  void ProcessPlanar(float* const* planes, int channels, int frames)
++  {
++    if (!planes || frames <= 0) return;
++    Refresh();
++    if (!active_) return;
++    const int n = std::min(channels, channels_);
++    for (int ch = 0; ch < n; ++ch)
++      if (planes[ch]) ProcessChannel(ch, planes[ch], frames, 1);
++  }
++
++  // Interleaved float, `channels` samples per frame.
++  void ProcessInterleaved(float* data, int channels, int frames)
++  {
++    if (!data || frames <= 0) return;
++    Refresh();
++    if (!active_) return;
++    const int n = std::min(channels, channels_);
++    for (int ch = 0; ch < n; ++ch)
++      ProcessChannel(ch, data + ch, frames, channels);
++  }
++
++  // Audio thread: true when Process*() would change the signal (lets callers skip conversions).
++  bool Active()
++  {
++    Refresh();
++    return active_;
++  }
++
++  // For tests / UI: magnitude response in dB of the current settings at `hz`.
++  double ResponseDb(double hz)
++  {
++    Refresh();
++    if (!active_) return 0.0;
++    double db = 20.0 * std::log10(preampLin_);
++    for (int b = 0; b < kBands; ++b)
++    {
++      if (!bandOn_[b]) continue;
++      const Coef& c = coef_[b];
++      const double w = 2.0 * kPi * hz / sampleRate_;
++      const double cw = std::cos(w), sw = std::sin(w);
++      const double c2 = std::cos(2 * w), s2 = std::sin(2 * w);
++      const double nr = c.b0 + c.b1 * cw + c.b2 * c2, ni = -(c.b1 * sw + c.b2 * s2);
++      const double dr = 1.0 + c.a1 * cw + c.a2 * c2, di = -(c.a1 * sw + c.a2 * s2);
++      db += 10.0 * std::log10((nr * nr + ni * ni) / (dr * dr + di * di));
++    }
++    return db;
++  }
++
++private:
++  static constexpr double kPi = 3.14159265358979323846;
++  static constexpr double kQ = 1.41;
++
++  struct Coef { double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; };
++  struct State { double z1 = 0, z2 = 0; };
++
++  // Pick up new settings (audio thread). Never blocks.
++  void Refresh()
++  {
++    if (!dirty_.load(std::memory_order_acquire)) return;
++    std::unique_lock<std::mutex> lk(mutex_, std::try_to_lock);
++    if (!lk.owns_lock()) return; // control thread is writing; retry on the next packet
++    const EqSettings s = pending_;
++    dirty_.store(false, std::memory_order_relaxed);
++    lk.unlock();
++    Rebuild(s);
++  }
++
++  void Rebuild(const EqSettings& s)
++  {
++    const bool wasActive = active_;
++    float maxBoost = 0.0f;
++    bool anyBand = false;
++    for (int b = 0; b < kBands; ++b)
++    {
++      const float g = s.bandsDb[static_cast<size_t>(b)];
++      const bool usable = EqSettings::kFreqs[static_cast<size_t>(b)] < 0.45 * sampleRate_;
++      const bool on = usable && std::fabs(g) >= 0.05f;
++      if (on)
++      {
++        const Coef c = MakeCoef(b, g);
++        if (!bandOn_[b] || c.b0 != coef_[b].b0 || c.a1 != coef_[b].a1 || c.a2 != coef_[b].a2)
++        {
++          if (!bandOn_[b]) ResetBandState(b); // avoid a click from stale state
++          coef_[b] = c;
++        }
++        maxBoost = std::max(maxBoost, g);
++        anyBand = true;
++      }
++      bandOn_[b] = on;
++    }
++    float pre = s.preampDb + (s.autoPreamp ? -maxBoost : 0.0f);
++    preampLin_ = std::pow(10.0, static_cast<double>(pre) / 20.0);
++    active_ = s.enabled && (anyBand || std::fabs(pre) >= 0.05f);
++    if (active_ && !wasActive)
++      for (int b = 0; b < kBands; ++b) ResetBandState(b);
++  }
++
++  Coef MakeCoef(int band, float gainDb) const
++  {
++    const double f0 = EqSettings::kFreqs[static_cast<size_t>(band)];
++    const double A = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
++    const double w0 = 2.0 * kPi * f0 / sampleRate_;
++    const double cw = std::cos(w0), sw = std::sin(w0);
++    double b0, b1, b2, a0, a1, a2;
++    if (band == 0 || band == kBands - 1)
++    {
++      // shelf, slope S = 1
++      const double alpha = sw / 2.0 * std::sqrt(2.0);
++      const double tsa = 2.0 * std::sqrt(A) * alpha;
++      if (band == 0)
++      {
++        b0 = A * ((A + 1) - (A - 1) * cw + tsa);
++        b1 = 2 * A * ((A - 1) - (A + 1) * cw);
++        b2 = A * ((A + 1) - (A - 1) * cw - tsa);
++        a0 = (A + 1) + (A - 1) * cw + tsa;
++        a1 = -2 * ((A - 1) + (A + 1) * cw);
++        a2 = (A + 1) + (A - 1) * cw - tsa;
++      }
++      else
++      {
++        b0 = A * ((A + 1) + (A - 1) * cw + tsa);
++        b1 = -2 * A * ((A - 1) + (A + 1) * cw);
++        b2 = A * ((A + 1) + (A - 1) * cw - tsa);
++        a0 = (A + 1) - (A - 1) * cw + tsa;
++        a1 = 2 * ((A - 1) - (A + 1) * cw);
++        a2 = (A + 1) - (A - 1) * cw - tsa;
++      }
++    }
++    else
++    {
++      const double alpha = sw / (2.0 * kQ);
++      b0 = 1 + alpha * A;  b1 = -2 * cw;  b2 = 1 - alpha * A;
++      a0 = 1 + alpha / A;  a1 = -2 * cw;  a2 = 1 - alpha / A;
++    }
++    Coef c;
++    c.b0 = b0 / a0; c.b1 = b1 / a0; c.b2 = b2 / a0; c.a1 = a1 / a0; c.a2 = a2 / a0;
++    return c;
++  }
++
++  void ResetBandState(int b)
++  {
++    for (int ch = 0; ch < kMaxChannels; ++ch) state_[ch][b] = State{};
++  }
++
++  void ProcessChannel(int ch, float* p, int frames, int stride)
++  {
++    State* st = state_[ch];
++    const double pre = preampLin_;
++    for (int i = 0; i < frames; ++i)
++    {
++      double x = static_cast<double>(*p) * pre;
++      for (int b = 0; b < kBands; ++b)
++      {
++        if (!bandOn_[b]) continue;
++        const Coef& c = coef_[b];
++        State& s = st[b];
++        const double y = c.b0 * x + s.z1;
++        s.z1 = c.b1 * x - c.a1 * y + s.z2;
++        s.z2 = c.b2 * x - c.a2 * y;
++        x = y;
++      }
++      if (x > 1.0) x = 1.0; else if (x < -1.0) x = -1.0;
++      *p = static_cast<float>(x);
++      p += stride;
++    }
++  }
++
++  // ---- shared with the control thread -------------------------------------------------
++  std::mutex mutex_;
++  EqSettings pending_;
++  std::atomic<bool> dirty_{false};
++
++  // ---- audio-thread only ----------------------------------------------------------------
++  double sampleRate_ = 48000.0;
++  int channels_ = 6;
++  bool active_ = false;
++  double preampLin_ = 1.0;
++  std::array<bool, kBands> bandOn_{};
++  Coef coef_[kBands];
++  State state_[kMaxChannels][kBands];
++};
+diff --git a/engine/src/SpdifEncoder.cpp b/engine/src/SpdifEncoder.cpp
+index 44f8d65..8cb7341 100644
+--- a/engine/src/SpdifEncoder.cpp
++++ b/engine/src/SpdifEncoder.cpp
+@@ -148,6 +148,7 @@ bool SpdifEncoder::Init(const Params& p)
+   }
+ 
+   framesPerPacket_ = codecCtx_->frame_size; // 1536 for AC3, 512 for DTS
++  eq_.Configure(sampleRate_, codecCtx_->ch_layout.nb_channels);
+ 
+   // Scratch frame holding the planar-float 5.1 samples. Both the swr path and the
+   // surround-filter path fill this.
+@@ -457,7 +458,9 @@ int SpdifEncoder::EncodePacket(const uint8_t* in, uint8_t* outBuf, int outSize)
+     if (got < 0) { LogAv("swr_convert", got); return -1; }
+   }
+ 
+-  // Per-channel trim applied to the 5.1 planar-float frame
++  // Equalizer first, then the per-channel trims, both on the 5.1 planar-float frame
++  eq_.ProcessPlanar(reinterpret_cast<float* const*>(frame_->extended_data),
++                    std::min(6, codecCtx_->ch_layout.nb_channels), frame_->nb_samples);
+   ApplyChannelGains();
+   ComputeLevels();
+ 
+diff --git a/engine/src/SpdifEncoder.h b/engine/src/SpdifEncoder.h
+index 13acffc..0d9807f 100644
+--- a/engine/src/SpdifEncoder.h
++++ b/engine/src/SpdifEncoder.h
+@@ -18,6 +18,8 @@
+ #include <cstdint>
+ #include <vector>
+ 
++#include "Equalizer.h"
++
+ extern "C" {
+ #include <libavcodec/avcodec.h>
+ #include <libavformat/avformat.h>
+@@ -70,6 +72,9 @@ public:
+   bool Init(const Params& p);
+   // Per-output-channel trim. Values are clamped to -60..0 dB; -60 dB is digital mute.
+   void SetChannelGainsDb(const std::array<float, 6>& gainsDb);
++  // Thread-safe live equalizer (10 bands, all channels). Runs on the 5.1 planar-float frame,
++  // right before the per-channel trims and the AC3 / DTS encode.
++  void SetEqualizer(const EqSettings& eq) { eq_.SetSettings(eq); }
+   void Close();
+   bool IsOpen() const { return codecCtx_ != nullptr; }
+ 
+@@ -141,6 +146,7 @@ private:
+   int              sampleRate_ = 48000;
+   int              framesPerPacket_ = 0;
+   std::array<std::atomic<float>, 6> channelGainLinear_;
++  GraphicEq        eq_;
+   int64_t          nextPts_ = 0;
+ 
+   // Scratch state used by OnWritePacket() during a single EncodePacket() call.
+diff --git a/engine/src/WasapiPassthrough.h b/engine/src/WasapiPassthrough.h
+index d7d5b56..ff42607 100644
+--- a/engine/src/WasapiPassthrough.h
++++ b/engine/src/WasapiPassthrough.h
+@@ -51,6 +51,8 @@ public:
+   void Stop();
+   // Thread-safe live trim for the six AC3 output channels, in dB.
+   void SetChannelGainsDb(const std::array<float, 6>& gainsDb) { enc_.SetChannelGainsDb(gainsDb); }
++  // Thread-safe live equalizer (see SpdifEncoder::SetEqualizer).
++  void SetEqualizer(const EqSettings& eq) { enc_.SetEqualizer(eq); }
+ 
+ private:
+   bool InitExclusive(int rate);
+diff --git a/engine/src/WasapiPcmOutput.cpp b/engine/src/WasapiPcmOutput.cpp
+index e3d9376..d4f6a4a 100644
+--- a/engine/src/WasapiPcmOutput.cpp
++++ b/engine/src/WasapiPcmOutput.cpp
+@@ -119,6 +119,7 @@ bool WasapiPcmOutput::Init(IMMDevice* dev, RingBuffer* ring, const CaptureFormat
+   }
+ 
+   outRate_ = mixRate;
++  eq_.Configure(static_cast<double>(mixRate), 2);
+   outBits_ = mixBits;
+   outBytesPerFrame_ = static_cast<size_t>(mixChannels) * (mixBits / 8);
+ 
+@@ -263,6 +264,34 @@ void WasapiPcmOutput::ApplyStereoGains(uint8_t* data, uint32_t frames)
+   }
+ }
+ 
++void WasapiPcmOutput::ApplyEq(uint8_t* data, uint32_t frames)
++{
++  if (!data || frames == 0 || !eq_.Active()) return;
++  const int n = static_cast<int>(frames);
++  if (outSampleFmt_ == AV_SAMPLE_FMT_FLT) {
++    eq_.ProcessInterleaved(reinterpret_cast<float*>(data), 2, n);
++    return;
++  }
++  const size_t count = static_cast<size_t>(frames) * 2;
++  if (eqScratch_.size() < count) eqScratch_.resize(count);
++  float* f = eqScratch_.data();
++  if (outSampleFmt_ == AV_SAMPLE_FMT_S16) {
++    auto* s = reinterpret_cast<int16_t*>(data);
++    for (size_t i = 0; i < count; ++i) f[i] = static_cast<float>(s[i]) * (1.0f / 32768.0f);
++    eq_.ProcessInterleaved(f, 2, n);
++    for (size_t i = 0; i < count; ++i)
++      s[i] = static_cast<int16_t>(std::clamp(std::lround(f[i] * 32768.0f), -32768L, 32767L));
++  } else if (outSampleFmt_ == AV_SAMPLE_FMT_S32) {
++    auto* s = reinterpret_cast<int32_t*>(data);
++    for (size_t i = 0; i < count; ++i) f[i] = static_cast<float>(static_cast<double>(s[i]) / 2147483648.0);
++    eq_.ProcessInterleaved(f, 2, n);
++    for (size_t i = 0; i < count; ++i) {
++      const double v = std::round(static_cast<double>(f[i]) * 2147483648.0);
++      s[i] = static_cast<int32_t>(std::clamp(v, -2147483648.0, 2147483647.0));
++    }
++  }
++}
++
+ void WasapiPcmOutput::ThreadProc()
+ {
+   DWORD taskIndex = 0;
+@@ -313,6 +342,7 @@ void WasapiPcmOutput::ThreadProc()
+         std::memset(output + static_cast<size_t>(produced) * outBytesPerFrame_, 0,
+                     static_cast<size_t>(writableFrames - static_cast<UINT32>(produced)) * outBytesPerFrame_);
+       ApplyStereoGains(output, static_cast<uint32_t>(produced));
++      ApplyEq(output, static_cast<uint32_t>(produced));
+       if (sharedMem_.IsOpen())
+       {
+         MeterSharedState* ms = sharedMem_.Get();
+diff --git a/engine/src/WasapiPcmOutput.h b/engine/src/WasapiPcmOutput.h
+index ac8c1f2..0b656dd 100644
+--- a/engine/src/WasapiPcmOutput.h
++++ b/engine/src/WasapiPcmOutput.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include "ComUtil.h"
++#include "Equalizer.h"
+ #include "MeterSharedState.h"
+ #include "RingBuffer.h"
+ #include "WasapiCapture.h"
+@@ -37,10 +38,13 @@ public:
+   // Reuse the GUI's six trims. In PCM mode only FL and FR (indices 0 and 1)
+   // apply; the four surround-channel controls are disabled in the UI.
+   void SetChannelGainsDb(const std::array<float, 6>& gainsDb);
++  // Thread-safe live equalizer (stereo, applied to the final PCM block).
++  void SetEqualizer(const EqSettings& eq) { eq_.SetSettings(eq); }
+ 
+ private:
+   void ThreadProc();
+   void ApplyStereoGains(uint8_t* data, uint32_t frames);
++  void ApplyEq(uint8_t* data, uint32_t frames);
+ 
+   ComPtr<IMMDevice> dev_;
+   ComPtr<IAudioClient> client_;
+@@ -61,6 +65,8 @@ private:
+   std::atomic_bool running_{false};
+   MeterSharedMemory sharedMem_;
+   std::array<std::atomic<float>, 2> gainsLinear_;
++  GraphicEq eq_;
++  std::vector<float> eqScratch_;
+   std::vector<uint8_t> inputStaging_;
+   uint32_t cycle_ = 0;
+ };
+diff --git a/engine/src/main.cpp b/engine/src/main.cpp
+index 6f355a3..0650e6c 100644
+--- a/engine/src/main.cpp
++++ b/engine/src/main.cpp
+@@ -62,6 +62,52 @@ static std::string Trim(const std::string& s)
+   return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+ }
+ 
++// ---- Equalizer keys, shared by the config file and the live control file -------------------
++//   eq=1|0                 enable / disable
++//   eq_bands=g0,...,g9     ten gains in dB: 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz
++//   eq_preamp=<dB>         manual pre-amp (-24..+6)
++//   eq_auto_preamp=1|0     lower the level by the largest boost (default 1)
++static bool ParseEqBands(const std::string& v, std::array<float, EqSettings::kBands>& out)
++{
++  std::array<float, EqSettings::kBands> tmp{};
++  size_t pos = 0;
++  for (int i = 0; i < EqSettings::kBands; ++i)
++  {
++    if (pos > v.size()) return false;
++    const char* begin = v.c_str() + pos;
++    char* end = nullptr;
++    const float f = std::strtof(begin, &end);
++    if (end == begin || !std::isfinite(f)) return false;
++    tmp[static_cast<size_t>(i)] = f;
++    pos = static_cast<size_t>(end - v.c_str());
++    while (pos < v.size() && (v[pos] == ' ' || v[pos] == '\t')) ++pos;
++    if (i < EqSettings::kBands - 1)
++    {
++      if (pos >= v.size() || v[pos] != ',') return false;
++      ++pos;
++    }
++  }
++  out = tmp;
++  return true;
++}
++
++// Returns true if `k` was an equalizer key (and it was consumed).
++static bool ApplyEqKey(EqSettings& eq, const std::string& k, const std::string& v)
++{
++  auto truthy = [](const std::string& x) { return x == "1" || x == "true" || x == "yes" || x == "on"; };
++  if (k == "eq")                { eq.enabled = truthy(v); return true; }
++  if (k == "eq_auto_preamp")    { eq.autoPreamp = truthy(v); return true; }
++  if (k == "eq_preamp")
++  {
++    char* end = nullptr;
++    const float f = std::strtof(v.c_str(), &end);
++    if (end != v.c_str()) eq.preampDb = f;
++    return true;
++  }
++  if (k == "eq_bands")          { ParseEqBands(v, eq.bandsDb); return true; }
++  return false;
++}
++
+ // Load a `key=value` config file (# or ; comments). CLI args override these.
+ // Keys: in, in_id, out, out_id, bitrate, safe, loopback, out_spdif.
+ static void LoadConfigFile(const std::string& path, Config& c)
+@@ -95,6 +141,7 @@ static void LoadConfigFile(const std::string& path, Config& c)
+     else if (k == "out_spdif") c.outAutoSpdif = truthy(v);
+     else if (k == "upmix")     c.upmix = v;
+     else if (k == "output_mode") c.outputMode = v;
++    else if (ApplyEqKey(c.eq, k, v)) { /* equalizer key */ }
+     else if (k == "dts_rate")
+     {
+       if (v == "half" || v == "768000" || v == "768k" || v == "768")
+@@ -113,6 +160,8 @@ struct RuntimeControlState
+   bool stop = false;
+   int reloadId = 0;
+   std::array<float, 6> gainsDb{{0, 0, 0, 0, 0, 0}};
++  bool hasEq = false; // true when the control file carries equalizer keys (they then win over the config file)
++  EqSettings eq;
+ };
+ 
+ // The GUI writes this small file atomically. Polling it avoids blocking the audio thread.
+@@ -142,6 +191,11 @@ static bool LoadRuntimeControlState(const std::string& path, RuntimeControlState
+       if (end != value.c_str()) state.reloadId = static_cast<int>(r);
+       continue;
+     }
++    if (ApplyEqKey(state.eq, key, value))
++    {
++      state.hasEq = true;
++      continue;
++    }
+     for (size_t i = 0; i < 6; ++i)
+     {
+       if (key != keys[i]) continue;
+@@ -450,6 +504,12 @@ int main(int argc, char** argv)
+       if (isPcm && pcmOut) pcmOut->SetChannelGainsDb(gains);
+       else if (ac3Out) ac3Out->SetChannelGainsDb(gains);
+     }
++
++    void SetEqualizer(const EqSettings& eq)
++    {
++      if (isPcm && pcmOut) pcmOut->SetEqualizer(eq);
++      else if (ac3Out) ac3Out->SetEqualizer(eq);
++    }
+   };
+ 
+   timeBeginPeriod(1);
+@@ -467,6 +527,10 @@ int main(int argc, char** argv)
+   const std::string controlPath = ExeDir() + "\\ac3-control.ini";
+   std::array<float, 6> lastGains{{0, 0, 0, 0, 0, 0}};
+   pipeline.SetChannelGainsDb(lastGains);
++  EqSettings lastEq = cfg.eq;
++  pipeline.SetEqualizer(lastEq);
++  if (cfg.eq.enabled)
++    std::printf("Equalizer: ON (preamp %.1f dB%s)\n", cfg.eq.preampDb, cfg.eq.autoPreamp ? " + auto" : "");
+   int lastReloadId = 0;
+   auto start = std::chrono::steady_clock::now();
+ 
+@@ -474,6 +538,7 @@ int main(int argc, char** argv)
+   {
+     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+     RuntimeControlState control;
++    control.eq = lastEq; // keys missing or half-written in the control file keep the last good EQ
+     if (LoadRuntimeControlState(controlPath, control))
+     {
+       if (control.stop)
+@@ -496,9 +561,17 @@ int main(int argc, char** argv)
+         else
+         {
+           pipeline.SetChannelGainsDb(control.gainsDb);
++          lastEq = control.hasEq ? control.eq : cfg.eq;
++          pipeline.SetEqualizer(lastEq);
+           std::printf("[Engine] Hot-reload successful.\n");
+         }
+       }
++      // Live equalizer edits (written by the switcher / a GUI) apply without restarting the engine.
++      if (control.hasEq && control.eq != lastEq)
++      {
++        lastEq = control.eq;
++        pipeline.SetEqualizer(lastEq);
++      }
+       if (control.gainsDb != lastGains)
+       {
+         pipeline.SetChannelGainsDb(control.gainsDb);
+diff --git a/engine/test/test_equalizer.cpp b/engine/test/test_equalizer.cpp
+new file mode 100644
+index 0000000..c72f939
+--- /dev/null
++++ b/engine/test/test_equalizer.cpp
+@@ -0,0 +1,172 @@
++// test_equalizer.cpp — GraphicEq contract: flat when off, correct gains, auto pre-amp, safety.
++#include "doctest.h"
++
++#include <atomic>
++#include <cmath>
++#include <thread>
++#include <vector>
++
++#include "Equalizer.h"
++
++namespace {
++
++constexpr double kPi = 3.14159265358979323846;
++
++std::vector<float> Sine(double hz, double rate, int n, float amp)
++{
++  std::vector<float> v(static_cast<size_t>(n));
++  for (int i = 0; i < n; ++i)
++    v[static_cast<size_t>(i)] = amp * static_cast<float>(std::sin(2.0 * kPi * hz * i / rate));
++  return v;
++}
++
++// RMS of the second half (lets the filter settle).
++double TailRms(const std::vector<float>& v)
++{
++  double s = 0;
++  const size_t start = v.size() / 2;
++  for (size_t i = start; i < v.size(); ++i) s += static_cast<double>(v[i]) * v[i];
++  return std::sqrt(s / static_cast<double>(v.size() - start));
++}
++
++EqSettings WithBand(int band, float db, bool autoPre)
++{
++  EqSettings s;
++  s.enabled = true;
++  s.autoPreamp = autoPre;
++  s.bandsDb[static_cast<size_t>(band)] = db;
++  return s;
++}
++
++} // namespace
++
++TEST_CASE("GraphicEq: disabled equalizer leaves samples untouched")
++{
++  GraphicEq eq;
++  eq.Configure(48000, 6);
++  EqSettings s = WithBand(5, 9.0f, false);
++  s.enabled = false;
++  eq.SetSettings(s);
++  auto x = Sine(1000, 48000, 4800, 0.5f);
++  auto y = x;
++  float* planes[1] = {y.data()};
++  eq.ProcessPlanar(planes, 1, static_cast<int>(y.size()));
++  CHECK(x == y);
++}
++
++TEST_CASE("GraphicEq: peaking band reaches its gain at the centre frequency")
++{
++  GraphicEq eq;
++  eq.Configure(48000, 6);
++  eq.SetSettings(WithBand(5, 6.0f, false)); // 1 kHz +6 dB
++  CHECK(eq.ResponseDb(1000.0) == doctest::Approx(6.0).epsilon(0.01));
++  CHECK(std::fabs(eq.ResponseDb(60.0)) < 0.5);
++  CHECK(std::fabs(eq.ResponseDb(12000.0)) < 0.5);
++
++  // and the real signal path agrees with the analytic response
++  auto x = Sine(1000, 48000, 48000, 0.25f);
++  auto y = x;
++  float* planes[1] = {y.data()};
++  eq.ProcessPlanar(planes, 1, static_cast<int>(y.size()));
++  const double gainDb = 20.0 * std::log10(TailRms(y) / TailRms(x));
++  CHECK(gainDb == doctest::Approx(6.0).epsilon(0.02));
++}
++
++TEST_CASE("GraphicEq: end bands are shelves")
++{
++  GraphicEq eq;
++  eq.Configure(48000, 6);
++  eq.SetSettings(WithBand(0, 6.0f, false)); // 31 Hz low shelf
++  CHECK(eq.ResponseDb(5.0) == doctest::Approx(6.0).epsilon(0.03));
++  CHECK(std::fabs(eq.ResponseDb(2000.0)) < 0.2);
++
++  eq.SetSettings(WithBand(9, -6.0f, false)); // 16 kHz high shelf
++  CHECK(eq.ResponseDb(21000.0) == doctest::Approx(-6.0).epsilon(0.1));
++  CHECK(std::fabs(eq.ResponseDb(500.0)) < 0.2);
++}
++
++TEST_CASE("GraphicEq: auto pre-amp cancels the largest boost")
++{
++  GraphicEq eq;
++  eq.Configure(48000, 6);
++  eq.SetSettings(WithBand(5, 12.0f, true));
++  CHECK(std::fabs(eq.ResponseDb(1000.0)) < 0.1);   // peak is back at 0 dB
++  CHECK(eq.ResponseDb(100.0) < -10.0);             // rest of the spectrum is lowered
++
++  EqSettings m = WithBand(5, 12.0f, false);
++  m.preampDb = -12.0f;                             // same thing, set by hand
++  eq.SetSettings(m);
++  CHECK(std::fabs(eq.ResponseDb(1000.0)) < 0.1);
++}
++
++TEST_CASE("GraphicEq: output never exceeds full scale")
++{
++  GraphicEq eq;
++  eq.Configure(48000, 6);
++  eq.SetSettings(WithBand(5, 12.0f, false)); // big boost, no compensation
++  auto y = Sine(1000, 48000, 9600, 1.0f);
++  float* planes[1] = {y.data()};
++  eq.ProcessPlanar(planes, 1, static_cast<int>(y.size()));
++  for (float v : y) { CHECK(std::isfinite(v)); CHECK(std::fabs(v) <= 1.0f); }
++}
++
++TEST_CASE("GraphicEq: interleaved and planar paths are identical")
++{
++  GraphicEq a, b;
++  a.Configure(48000, 2);
++  b.Configure(48000, 2);
++  EqSettings s = WithBand(3, 5.0f, true);
++  s.bandsDb[7] = -4.0f;
++  a.SetSettings(s);
++  b.SetSettings(s);
++
++  const int n = 4800;
++  auto l = Sine(300, 48000, n, 0.3f), r = Sine(3000, 48000, n, 0.3f);
++  std::vector<float> inter(static_cast<size_t>(n) * 2);
++  for (int i = 0; i < n; ++i) { inter[2 * i] = l[i]; inter[2 * i + 1] = r[i]; }
++
++  float* planes[2] = {l.data(), r.data()};
++  a.ProcessPlanar(planes, 2, n);
++  b.ProcessInterleaved(inter.data(), 2, n);
++  for (int i = 0; i < n; ++i)
++  {
++    REQUIRE(inter[2 * i] == doctest::Approx(l[i]).epsilon(1e-6));
++    REQUIRE(inter[2 * i + 1] == doctest::Approx(r[i]).epsilon(1e-6));
++  }
++}
++
++TEST_CASE("GraphicEq: bands above 45% of the sample rate are skipped, no NaN")
++{
++  GraphicEq eq;
++  eq.Configure(32000, 6); // 16 kHz is Nyquist here
++  eq.SetSettings(WithBand(9, 12.0f, false));
++  auto y = Sine(1000, 32000, 3200, 0.5f);
++  float* planes[1] = {y.data()};
++  eq.ProcessPlanar(planes, 1, static_cast<int>(y.size()));
++  for (float v : y) CHECK(std::isfinite(v));
++  CHECK(std::fabs(eq.ResponseDb(1000.0)) < 0.05);
++}
++
++TEST_CASE("GraphicEq: settings can change from another thread while processing")
++{
++  GraphicEq eq;
++  eq.Configure(48000, 6);
++  std::atomic<bool> stop{false};
++  std::thread ctl([&] {
++    float g = 0;
++    while (!stop.load())
++    {
++      g = (g >= 12.0f) ? -12.0f : g + 1.5f;
++      eq.SetSettings(WithBand(4, g, true));
++    }
++  });
++  auto y = Sine(500, 48000, 480, 0.4f);
++  for (int i = 0; i < 4000; ++i)
++  {
++    float* planes[1] = {y.data()};
++    eq.ProcessPlanar(planes, 1, static_cast<int>(y.size()));
++    for (float v : y) REQUIRE(std::isfinite(v));
++  }
++  stop.store(true);
++  ctl.join();
++}
