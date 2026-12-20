@@ -97,6 +97,30 @@ jobs:
           Compress-Archive -Path "$d/*" -DestinationPath "engine-eq-win64.zip" -Force
           Compress-Archive -Path "eq-addon/switcher/*" -DestinationPath "AC3-Switcher-v3.zip" -Force
 
+      # Optional: turn the settings menu into a single AC3-Switcher.exe with PS2EXE.
+      # Runs under Windows PowerShell 5.1 (shell: powershell). If it fails, the .ps1 zip still ships.
+      - name: Convert settings menu to .exe (PS2EXE)
+        id: ps2exe
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
+          Install-Module -Name ps2exe -Scope CurrentUser -Force -AllowClobber
+          $out = Join-Path $PWD "dist-switcher-exe"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $icon = (Resolve-Path "installer/app.ico").Path
+          Invoke-ps2exe -inputFile (Resolve-Path "eq-addon/switcher/AC3-Switcher.ps1").Path `
+            -outputFile (Join-Path $out "AC3-Switcher.exe") `
+            -noConsole -noOutput -noError -STA `
+            -iconFile $icon `
+            -title "Virtual AC3 Encoder Switcher" -product "Virtual AC3 Encoder Switcher" `
+            -version 3.0.0.0
+          if (-not (Test-Path (Join-Path $out "AC3-Switcher.exe"))) { throw "PS2EXE did not produce AC3-Switcher.exe" }
+          Copy-Item "eq-addon/switcher/AudioDeviceCmdlets.dll" $out
+          Get-ChildItem $out | Format-Table Name, Length
+          Compress-Archive -Path "$out/*" -DestinationPath "AC3-Switcher-exe-v3.zip" -Force
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -104,6 +128,7 @@ jobs:
           path: |
             engine-eq-win64.zip
             AC3-Switcher-v3.zip
+            AC3-Switcher-exe-v3.zip
 
       - name: Publish Release (as pre-release, so the repo's own version numbering is untouched)
         if: ${{ github.event.inputs.publish_release != 'false' }}
@@ -112,6 +137,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "eq-build-${{ github.run_number }}"
-          $notes = "Built from commit ${{ github.sha }}.`n`n- **engine-eq-win64.zip**: engine.exe + DLLs with the 10-band equalizer. Replace engine.exe (and the DLLs) in your install folder.`n- **AC3-Switcher-v3.zip**: settings menu / tray app (extract anywhere, run Run-AC3-Switcher.bat)."
-          gh release create $tag "engine-eq-win64.zip" "AC3-Switcher-v3.zip" --prerelease --title "Engine with equalizer + settings menu ($tag)" --notes $notes
+          $files = @("engine-eq-win64.zip", "AC3-Switcher-v3.zip")
+          $exeNote = ""
+          if (Test-Path "AC3-Switcher-exe-v3.zip") {
+            $files += "AC3-Switcher-exe-v3.zip"
+            $exeNote = "`n- **AC3-Switcher-exe-v3.zip**: the same settings menu as a single AC3-Switcher.exe (keep AudioDeviceCmdlets.dll next to it). Some antivirus tools flag converted scripts; the .ps1 zip always works."
+          }
+          $notes = "Built from commit ${{ github.sha }}.`n`n- **engine-eq-win64.zip**: engine.exe + DLLs with the 10-band equalizer. Replace engine.exe (and the DLLs) in your install folder.`n- **AC3-Switcher-v3.zip**: settings menu / tray app as script (extract anywhere, run Run-AC3-Switcher.bat).$exeNote"
+          gh release create $tag @files --prerelease --title "Engine with equalizer + settings menu ($tag)" --notes $notes
           $global:LASTEXITCODE = 0
