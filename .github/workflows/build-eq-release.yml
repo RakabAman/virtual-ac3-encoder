@@ -1,0 +1,96 @@
+name: Build engine with equalizer + publish settings menu
+
+# Builds THIS repo's engine after applying eq-addon/patches/engine-equalizer.patch to the
+# temporary build checkout (the committed source files are never modified), then publishes
+#   - engine-eq-win64.zip   (engine.exe + DLLs, with the 10-band equalizer)
+#   - AC3-Switcher-v3.zip   (settings menu / tray app from eq-addon/switcher)
+# as one GitHub pre-release. Manual trigger only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish the zips as a GitHub Release (easy download link)'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write            # only used to publish the Release
+
+jobs:
+  build:
+    name: Build engine (Windows, VS 2022) + package
+    runs-on: windows-2022
+    steps:
+      - name: Do not convert line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Apply equalizer patch (build checkout only, nothing is committed)
+        shell: pwsh
+        run: |
+          git apply --check --ignore-whitespace eq-addon/patches/engine-equalizer.patch
+          if ($LASTEXITCODE -ne 0) { throw "engine-equalizer.patch no longer applies: the engine sources changed in this repo. Ask for an updated patch." }
+          git apply --ignore-whitespace eq-addon/patches/engine-equalizer.patch
+          git status --short
+
+      - name: Cache FFmpeg dev libs
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
+
+      - name: Fetch FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+
+      - name: Configure (CMake, VS 2022 x64)
+        shell: pwsh
+        run: cmake -S engine -B engine/build -G "Visual Studio 17 2022" -A x64 "-DVAC3_VERSION=eq-${{ github.run_number }}"
+
+      - name: Build (Release)
+        shell: pwsh
+        run: cmake --build engine/build --config Release
+
+      - name: Unit tests (includes the new equalizer tests)
+        shell: pwsh
+        run: ctest --test-dir engine/build -C Release --output-on-failure
+
+      - name: Package engine + DLLs, and the settings menu
+        shell: pwsh
+        run: |
+          $d = "dist-engine"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Copy-Item engine/build/Release/*.exe $d
+          Copy-Item engine/build/Release/*.dll $d
+          foreach ($x in 'VCRUNTIME140.dll','VCRUNTIME140_1.dll','MSVCP140.dll') {
+            Copy-Item "$env:WINDIR/System32/$x" $d -Force
+          }
+          Get-ChildItem $d | Format-Table Name, Length
+          Compress-Archive -Path "$d/*" -DestinationPath "engine-eq-win64.zip" -Force
+          Compress-Archive -Path "eq-addon/switcher/*" -DestinationPath "AC3-Switcher-v3.zip" -Force
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eq-build-${{ github.run_number }}
+          path: |
+            engine-eq-win64.zip
+            AC3-Switcher-v3.zip
+
+      - name: Publish Release (as pre-release, so the repo's own version numbering is untouched)
+        if: ${{ github.event.inputs.publish_release != 'false' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "eq-build-${{ github.run_number }}"
+          $notes = "Built from commit ${{ github.sha }}.`n`n- **engine-eq-win64.zip**: engine.exe + DLLs with the 10-band equalizer. Replace engine.exe (and the DLLs) in your install folder.`n- **AC3-Switcher-v3.zip**: settings menu / tray app (extract anywhere, run Run-AC3-Switcher.bat)."
+          gh release create $tag "engine-eq-win64.zip" "AC3-Switcher-v3.zip" --prerelease --title "Engine with equalizer + settings menu ($tag)" --notes $notes
+          $global:LASTEXITCODE = 0
